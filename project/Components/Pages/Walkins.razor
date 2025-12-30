@@ -1,0 +1,2076 @@
+﻿@page "/walkins"
+@layout MainLayout
+@using System.Diagnostics
+@using System.Linq
+@inject IJSRuntime JSRuntime
+@inject AppDbContext Context
+@inject IDbContextFactory<AppDbContext> DbContextFactory
+@inject IToastService ToastService
+@inject IPayMongoService PayMongoService
+@inject NavigationManager NavigationManager
+@inject IAuthService AuthService
+@using project.Models
+@using project.Data
+@using Microsoft.EntityFrameworkCore
+@using project.Services
+@using TrainerScheduleModel = project.Models.TrainerSchedule
+
+<div class="members-container">
+    <!-- Loading Indicator -->
+    @if (isLoading)
+    {
+        <div class="loading-overlay">
+            <div class="loading-spinner">Loading walk-ins...</div>
+        </div>
+    }
+
+    <!-- Page Header - title only (search/add moved below like Members table) -->
+    <div class="page-header">
+        <h1 class="page-title">Walk-in Customers</h1>
+    </div>
+
+    <!-- Walk-ins Data Table -->
+    <div class="table-container">
+        <div class="table-toolbar">
+            <span class="table-title">Walk-in Customers</span>
+            <input type="text"
+                   class="search-bar"
+                   placeholder="Search walk-ins..."
+                   @bind="searchQuery"
+                   @bind:event="oninput"
+                   @onkeyup="HandleSearch" />
+            <button class="add-member-btn" @onclick="OpenAddWalkinModal">+ Add Walk-in</button>
+        </div>
+        <table class="members-table">
+            <thead>
+                <tr>
+                    <th>NAME</th>
+                    <th>VISIT DATE</th>
+                    <th>PAYMENT AMOUNT</th>
+                    <th>PAYMENT METHOD</th>
+                    <th>TRAINER</th>
+                    <th class="actions-header">ACTIONS</th>
+                </tr>
+            </thead>
+            <tbody>
+                @if (filteredWalkins == null || !filteredWalkins.Any())
+                {
+                    <tr>
+                        <td colspan="6" class="no-data">
+                            <div class="no-data-content">
+                                <span class="no-data-icon">🚶‍♂️</span>
+                                <p>No walk-in customers found</p>
+                                <p class="no-data-sub">Add your first walk-in customer</p>
+                            </div>
+                        </td>
+                    </tr>
+                }
+                else
+                {
+                    @foreach (var walkin in PaginatedWalkins)
+                    {
+                        <tr>
+                            <td>
+                                <div class="member-info">
+                                    @{
+                                        var fullName = GetFullName(walkin);
+                                        var initial = !string.IsNullOrEmpty(fullName) ? fullName.Substring(0, 1).ToUpper() : "?";
+                                    }
+                                    <div class="member-avatar">@initial</div>
+                                    <span>@fullName</span>
+                                </div>
+                            </td>
+                            <td>@walkin.VisitDate.ToString("MMM dd, yyyy hh:mm tt")</td>
+                            <td class="amount-cell">
+                                <span class="payment-amount">₱@walkin.PaymentAmount.ToString("N2")</span>
+                            </td>
+                            <td>
+                                <span class="payment-method-tag">@walkin.PaymentMethod</span>
+                            </td>
+                            <td>
+                                <div class="trainer-info">
+                                    @if (walkin.TrainerID.HasValue && walkin.Trainer != null)
+                                    {
+                                        <div class="trainer-name">@walkin.Trainer.FullName</div>
+                                        <div class="trainer-specialty">@walkin.Trainer.Specialty</div>
+                                        @if (walkin.TrainerSchedule != null)
+                                        {
+                                            <div class="trainer-schedule">@walkin.TrainerSchedule.DisplayText</div>
+                                        }
+                                    }
+                                    else
+                                    {
+                                        <span class="no-trainer">No trainer assigned</span>
+                                    }
+                                </div>
+                            </td>
+                            <td class="actions-cell">
+                                <div class="action-buttons">
+                                    <button class="action-btn convert-btn" @onclick="() => ConvertToMember(walkin)" title="Convert to Member">
+                                        <img src="/convert_icon.svg" class="action-icon" alt="Convert to Member" />
+                                    </button>
+                                </div>
+                            </td>
+                        </tr>
+                    }
+                }
+            </tbody>
+        </table>
+        
+        <!-- Pagination Controls for Walk-ins -->
+        @if (filteredWalkins != null && filteredWalkins.Any() && TotalPages > 1)
+        {
+            <div class="pagination-container">
+                <div class="pagination-info">
+                    Showing @((currentPage - 1) * itemsPerPage + 1) - @(Math.Min(currentPage * itemsPerPage, filteredWalkins.Count)) of @filteredWalkins.Count
+                </div>
+                <div class="pagination-controls">
+                    <button class="pagination-btn" 
+                            @onclick="PreviousPage" 
+                            disabled="@(currentPage == 1)">
+                        Previous
+                    </button>
+                    @foreach (var pageNum in GetPageNumbers(currentPage, TotalPages))
+                    {
+                        @if (pageNum == -1)
+                        {
+                            <span class="pagination-ellipsis">...</span>
+                        }
+                        else
+                        {
+                            <button class="pagination-btn @(pageNum == currentPage ? "active" : "")" 
+                                    @onclick="() => GoToPage(pageNum)">
+                                @pageNum
+                            </button>
+                        }
+                    }
+                    <button class="pagination-btn" 
+                            @onclick="NextPage" 
+                            disabled="@(currentPage == TotalPages)">
+                        Next
+                    </button>
+                </div>
+            </div>
+        }
+    </div>
+
+    <!-- Add/Edit Walk-in Modal -->
+    @if (showWalkinModal)
+    {
+        <div class="modal-overlay" @onclick="CloseModal" @onfocusin="OnModalFocus">
+            <div class="modal-content" @onclick:stopPropagation="true">
+                <div class="modal-header">
+                    <h2>@(isEditMode ? "Edit Walk-in" : "Add Walk-in Customer")</h2>
+                    <button class="close-btn" @onclick="CloseModal">×</button>
+                </div>
+
+                <div class="modal-body">
+                    <!-- Name Fields - 3 columns like Member modal -->
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label class="required">First Name</label>
+                            <input type="text"
+                                   class="form-control @(validationErrors.ContainsKey("FirstName") ? "error" : "")"
+                                   @bind="currentWalkin.FirstName"
+                                   placeholder="Enter first name" />
+                            @if (validationErrors.ContainsKey("FirstName"))
+                            {
+                                <div class="error-message">@validationErrors["FirstName"]</div>
+                            }
+                        </div>
+
+                        <div class="form-group">
+                            <label>Middle Name</label>
+                            <input type="text"
+                                   class="form-control @(validationErrors.ContainsKey("MiddleName") ? "error" : "")"
+                                   @bind="currentWalkin.MiddleName"
+                                   placeholder="Enter middle name (optional)" />
+                            @if (validationErrors.ContainsKey("MiddleName"))
+                            {
+                                <div class="error-message">@validationErrors["MiddleName"]</div>
+                            }
+                        </div>
+
+                        <div class="form-group">
+                            <label class="required">Last Name</label>
+                            <input type="text"
+                                   class="form-control @(validationErrors.ContainsKey("LastName") ? "error" : "")"
+                                   @bind="currentWalkin.LastName"
+                                   placeholder="Enter last name" />
+                            @if (validationErrors.ContainsKey("LastName"))
+                            {
+                                <div class="error-message">@validationErrors["LastName"]</div>
+                            }
+                        </div>
+                    </div>
+
+                    <!-- Visit Date -->
+                    <div class="form-group">
+                        <label class="required">Visit Date & Time</label>
+                        <input type="datetime-local"
+                               class="form-control @(validationErrors.ContainsKey("VisitDate") ? "error" : "")"
+                               @bind="currentWalkin.VisitDate"
+                               @bind:format="yyyy-MM-ddTHH:mm"
+                               readonly />
+                        @if (validationErrors.ContainsKey("VisitDate"))
+                        {
+                            <div class="error-message">@validationErrors["VisitDate"]</div>
+                        }
+                    </div>
+
+                    <!-- Payment Amount -->
+                    <div class="form-group">
+                        <label class="required">Payment Amount (₱)</label>
+                        @if (!isEditMode)
+                        {
+                            <input type="number"
+                                   step="0.01"
+                                   class="form-control @(validationErrors.ContainsKey("PaymentAmount") ? "error" : "")"
+                                   @bind="currentWalkin.PaymentAmount"
+                                   placeholder="Enter payment amount"
+                                   readonly />
+                            <small style="color: #666; font-size: 12px; margin-top: 5px; display: block;">
+                                Price is automatically set from Plans & Pricing configuration.
+                            </small>
+                        }
+                        else
+                        {
+                            <input type="number"
+                                   step="0.01"
+                                   class="form-control @(validationErrors.ContainsKey("PaymentAmount") ? "error" : "")"
+                                   @bind="currentWalkin.PaymentAmount"
+                                   placeholder="Enter payment amount" />
+                        }
+                        @if (validationErrors.ContainsKey("PaymentAmount"))
+                        {
+                            <div class="error-message">@validationErrors["PaymentAmount"]</div>
+                        }
+                    </div>
+
+                    <!-- Payment Method -->
+                    <div class="form-group">
+                        <label class="required">Payment Method</label>
+                        <div class="select-wrapper">
+                            <select class="form-control select-dropdown @(validationErrors.ContainsKey("PaymentMethod") ? "error" : "")" @bind="currentWalkin.PaymentMethod" @bind:after="OnPaymentMethodChanged">
+                                <option value="Cash">Cash</option>
+                                <option value="PayMongo">PayMongo</option>
+                            </select>
+                            <span class="dropdown-arrow">▼</span>
+                        </div>
+                        @if (validationErrors.ContainsKey("PaymentMethod"))
+                        {
+                            <div class="error-message">@validationErrors["PaymentMethod"]</div>
+                        }
+                        @if (currentWalkin.PaymentMethod == "PayMongo")
+                        {
+                            <div class="paymongo-info">
+                                <p><strong>Online Payment:</strong> Customer will be redirected to PayMongo to complete payment via GCash, PayMaya, Credit Card, or other methods.</p>
+                            </div>
+                        }
+                    </div>
+
+                    
+                    <!-- Trainer Assignment -->
+                    <div class="form-group">
+                        <label>Assign Trainer (Optional)</label>
+                        <div class="select-wrapper">
+                            <select class="form-control select-dropdown" @bind="currentWalkin.TrainerID" @bind:after="OnTrainerChanged">
+                                <option value="">Select a trainer (optional)</option>
+                                @foreach (var trainer in availableTrainers)
+                                {
+                                    <option value="@trainer.TrainerID">@trainer.FullName - @trainer.Specialty</option>
+                                }
+                            </select>
+                            <span class="dropdown-arrow">▼</span>
+                        </div>
+                    </div>
+
+                    @if (currentWalkin.TrainerID.HasValue)
+                    {
+                        <div class="form-group">
+                            <label class="required">Preferred Schedule</label>
+                            @if (visibleSchedules.Any())
+                            {
+                                <div class="select-wrapper">
+                                    <select class="form-control select-dropdown @(validationErrors.ContainsKey("TrainerScheduleID") ? "error" : "")"
+                                            @bind="selectedTrainerScheduleId"
+                                            @bind:after="OnScheduleChanged">
+                                        <option value="0">Select schedule</option>
+                                        @foreach (var schedule in visibleSchedules)
+                                        {
+                                            <option value="@schedule.TrainerScheduleID">@schedule.DisplayText</option>
+                                        }
+                                    </select>
+                                    <span class="dropdown-arrow">▼</span>
+                                </div>
+                                @if (validationErrors.ContainsKey("TrainerScheduleID"))
+                                {
+                                    <div class="error-message">@validationErrors["TrainerScheduleID"]</div>
+                                }
+                            }
+                            else
+                            {
+                                <div class="info-box">
+                                    <span class="info-icon">ℹ️</span>
+                                    <div class="info-content">
+                                        <strong>No schedule available</strong>
+                                        <p>This trainer has no schedule configured yet.</p>
+                                    </div>
+                                </div>
+                            }
+                        </div>
+                    }
+
+                    <!-- General error message -->
+                    @if (validationErrors.ContainsKey("General"))
+                    {
+                        <div class="general-error-message">
+                            @validationErrors["General"]
+                        </div>
+                    }
+                </div>
+
+                <div class="modal-footer">
+                    <button class="btn btn-cancel" @onclick="CloseModal" disabled="@(isProcessingPayment || isVerifyingPayment)">Cancel</button>
+                    @if (showVerifyPaymentButton && !string.IsNullOrEmpty(pendingPaymentIntentId))
+                    {
+                        <button class="btn btn-verify" @onclick="VerifyAndSavePayment" disabled="@(isProcessingPayment || isVerifyingPayment)">
+                            @if (isVerifyingPayment)
+                            {
+                                <span>Verifying Payment...</span>
+                            }
+                            else
+                            {
+                                <span>Verify Payment</span>
+                            }
+                        </button>
+                    }
+                    <button class="btn btn-save" @onclick="SaveWalkin" @onclick:preventDefault="true" disabled="@(isProcessingPayment || isVerifyingPayment || showVerifyPaymentButton)">
+                        @if (isProcessingPayment)
+                        {
+                            <span>Processing Payment...</span>
+                        }
+                        else if (currentWalkin.PaymentMethod == "PayMongo" && !isEditMode && !showVerifyPaymentButton)
+                        {
+                            <span>Proceed to Payment</span>
+                        }
+                        else
+                        {
+                            <span>@(isEditMode ? "Update" : "Add") Walk-in</span>
+                        }
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+</div>
+
+<style>
+    .members-container {
+        padding: 30px;
+        background: #ffffff;
+        min-height: 0; /* no extra height when data is short */
+    }
+
+    /* Page Header */
+    .page-header {
+        background: white;
+        padding: 25px 30px;
+        display: flex;
+        justify-content: flex-start; /* only title now */
+        align-items: center;
+        margin: 0 0 30px 0;
+        border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+    }
+
+    .page-title {
+        font-size: 24px;
+        font-weight: 600;
+        margin: 0;
+        color: #333;
+    }
+
+    .search-bar {
+        padding: 10px 15px;
+        border: 1px solid #ddd;
+        border-radius: 6px;
+        width: 250px;
+        font-size: 14px;
+        transition: all 0.3s;
+    }
+
+        .search-bar:focus {
+            outline: none;
+            border-color: #3498db;
+            box-shadow: 0 0 0 3px rgba(52, 152, 219, 0.1);
+        }
+
+    .add-member-btn {
+        background: #3498db;
+        color: white;
+        border: none;
+        padding: 10px 20px;
+        border-radius: 6px;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.3s;
+    }
+
+        .add-member-btn:hover {
+            background: #2980b9;
+            transform: translateY(-1px);
+            box-shadow: 0 4px 12px rgba(52, 152, 219, 0.3);
+        }
+
+    .select-wrapper {
+        position: relative;
+        display: inline-block;
+        width: 100%;
+    }
+
+    .select-dropdown {
+        appearance: none;
+        -webkit-appearance: none;
+        -moz-appearance: none;
+        padding-right: 40px;
+        background: white;
+        cursor: pointer;
+        width: 100%;
+        padding: 12px;
+        border: 1px solid #ddd;
+        border-radius: 8px;
+        font-size: 15px;
+        transition: all 0.3s;
+    }
+
+    .dropdown-arrow {
+        position: absolute;
+        right: 15px;
+        top: 50%;
+        transform: translateY(-50%);
+        pointer-events: none;
+        font-size: 14px;
+        color: #999;
+    }
+
+    /* Table Container */
+    .table-container {
+        margin: 0;
+        background: white;
+        border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.1);
+        overflow-x: auto;
+        overflow-y: auto; /* only appears if content really overflows */
+    }
+
+    /* Toolbar under header, like Members/Trainers */
+    .table-toolbar {
+        display: flex;
+        align-items: center;
+        padding: 12px 16px 8px 16px;
+        margin-bottom: 4px;
+        gap: 10px;
+    }
+
+    .table-toolbar .table-title {
+        font-size: 16px;
+        font-weight: 600;
+        color: #234060;
+    }
+
+    .table-toolbar .search-bar {
+        margin-left: auto;
+        max-width: 260px;
+    }
+
+    .table-toolbar .add-member-btn {
+        margin-left: 8px;
+        white-space: nowrap;
+    }
+
+    .members-table {
+        width: 100%;
+        border-collapse: collapse;
+    }
+
+        .members-table thead {
+            background: #234060;
+            color: white;
+        }
+
+        .members-table th {
+            padding: 16px;
+            text-align: left;
+            font-weight: 600;
+            font-size: 14px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            border-bottom: 2px solid #1a3450;
+        }
+
+        .members-table th.actions-header {
+            text-align: center;
+        }
+
+        .members-table td {
+            padding: 16px;
+            border-bottom: 1px solid #f0f0f0;
+            color: #333;
+        }
+
+        .members-table td.actions-cell {
+            text-align: center;
+        }
+
+        .members-table tbody tr {
+            transition: background 0.2s;
+        }
+
+            .members-table tbody tr:hover {
+                background: #f8f9fa;
+            }
+
+    .member-info {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+    }
+
+    .member-avatar {
+        width: 36px;
+        height: 36px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: bold;
+        font-size: 14px;
+    }
+
+    /* Payment Amount Styling */
+    .amount-cell {
+        font-weight: normal;
+    }
+
+    .trainer-info {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+
+    .trainer-name {
+        font-weight: normal;
+        color: #333;
+        font-size: 13px;
+    }
+
+    .trainer-specialty {
+        font-size: 11px;
+        color: #666;
+        background: #f8f9fa;
+        padding: 2px 6px;
+        border-radius: 10px;
+        display: inline-block;
+    }
+
+    .trainer-schedule {
+        font-size: 11px;
+        color: #2d5bd1;
+    }
+
+    .no-trainer {
+        color: #999;
+        font-style: italic;
+        font-size: 13px;
+    }
+
+    .payment-amount {
+        color: #27ae60;
+        font-size: 15px;
+    }
+
+    .payment-method-tag {
+        color: #333;
+        font-size: 14px;
+    }
+
+    .action-buttons {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+    }
+
+    .convert-btn {
+        background: transparent;
+        color: #3498db;
+    }
+
+    .convert-btn:hover {
+        background: transparent;
+        transform: scale(1.1);
+    }
+
+    .convert-btn:hover .action-icon {
+        opacity: 0.8;
+    }
+
+    .action-btn {
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        padding: 8px;
+        border-radius: 6px;
+        transition: all 0.2s;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 36px;
+        height: 36px;
+    }
+
+    .action-icon {
+        width: 18px;
+        height: 18px;
+        transition: all 0.2s;
+    }
+
+    .action-buttons {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .edit-btn {
+        background: #e3f2fd;
+        color: #3498db;
+    }
+
+        .edit-btn:hover {
+            background: #3498db;
+            transform: scale(1.1);
+        }
+
+            .edit-btn:hover .action-icon {
+                filter: brightness(0) invert(1);
+            }
+
+    .archive-btn {
+        background: #fff3e0;
+        color: #f39c12;
+    }
+
+        .archive-btn:hover {
+            background: #f39c12;
+            transform: scale(1.1);
+        }
+
+            .archive-btn:hover .action-icon {
+                filter: brightness(0) invert(1);
+            }
+
+    .no-data {
+        text-align: center;
+        padding: 60px 20px;
+    }
+
+    .no-data-content {
+        color: #999;
+    }
+
+    .no-data-icon {
+        font-size: 64px;
+        display: block;
+        margin-bottom: 16px;
+    }
+
+    .no-data-content p {
+        margin: 8px 0;
+        font-size: 16px;
+    }
+
+    .no-data-sub {
+        font-size: 14px;
+        color: #bbb;
+    }
+
+    /* Modal Styles */
+    .modal-overlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background: rgba(0, 0, 0, 0.5);
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        z-index: 1000;
+    }
+
+    .modal-content {
+        width: 95%;
+        max-width: 900px;
+        background: white;
+        border-radius: 16px;
+        display: flex;
+        flex-direction: column;
+        max-height: 95vh;
+        overflow: hidden;
+        box-shadow: 0 10px 40px rgba(0, 0, 0, 0.2);
+    }
+
+    .modal-header {
+        padding: 20px 24px;
+        border-bottom: 1px solid #eee;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+
+        .modal-header h2 {
+            margin: 0;
+            font-size: 22px;
+            color: #333;
+        }
+
+    .close-btn {
+        background: transparent;
+        border: none;
+        font-size: 32px;
+        color: #999;
+        cursor: pointer;
+        line-height: 1;
+        padding: 0;
+        width: 32px;
+        height: 32px;
+        transition: color 0.2s;
+    }
+
+        .close-btn:hover {
+            color: #333;
+        }
+
+    .modal-body {
+        padding: 24px;
+        overflow-y: auto;
+        flex: 1;
+    }
+
+    .form-row {
+        display: flex;
+        gap: 16px;
+        flex-wrap: wrap;
+    }
+
+    .form-row .form-group {
+        flex: 1;
+        min-width: 0;
+    }
+
+    .form-group {
+        margin-bottom: 20px;
+        position: relative;
+    }
+
+        .form-group label {
+            display: block;
+            margin-bottom: 8px;
+            font-weight: 600;
+            color: #333;
+            font-size: 14px;
+        }
+
+    .form-control {
+        width: 100%;
+        padding: 12px;
+        border: 1px solid #ddd;
+        border-radius: 8px;
+        font-size: 15px;
+        transition: all 0.3s;
+    }
+
+        .form-control:focus {
+            outline: none;
+            border-color: #5cb85c;
+            box-shadow: 0 0 0 3px rgba(92, 184, 92, 0.1);
+        }
+
+        .form-control[readonly] {
+            background-color: #f8f9fa;
+            cursor: not-allowed;
+            border-color: #5cb85c;
+        }
+
+        .form-control[readonly]:focus {
+            border-color: #5cb85c;
+            box-shadow: 0 0 0 3px rgba(92, 184, 92, 0.1);
+        }
+
+        /* Error state for form controls */
+        .form-control.error {
+            border-color: #e74c3c;
+            box-shadow: 0 0 0 3px rgba(231, 76, 60, 0.1);
+        }
+
+            .form-control.error:focus {
+                border-color: #e74c3c;
+                box-shadow: 0 0 0 3px rgba(231, 76, 60, 0.1);
+            }
+
+    /* Info Box */
+    .info-box {
+        background: #fff3e0;
+        border: 1px solid #ffcc80;
+        border-radius: 8px;
+        padding: 16px;
+        display: flex;
+        gap: 12px;
+        margin-top: 10px;
+    }
+
+    .info-icon {
+        font-size: 20px;
+        flex-shrink: 0;
+    }
+
+    .info-content {
+        flex: 1;
+    }
+
+        .info-content strong {
+            color: #e65100;
+            font-size: 14px;
+            display: block;
+            margin-bottom: 4px;
+        }
+
+        .info-content p {
+            color: #424242;
+            font-size: 13px;
+            margin: 0;
+            line-height: 1.4;
+        }
+
+    /* Error message styles */
+    .error-message {
+        color: #e74c3c;
+        font-size: 12px;
+        margin-top: 4px;
+        font-weight: 500;
+        display: block;
+        height: 16px;
+        overflow: hidden;
+    }
+
+    .general-error-message {
+        background: #ffeaea;
+        color: #e74c3c;
+        padding: 12px;
+        border-radius: 8px;
+        font-size: 14px;
+        font-weight: 500;
+        border: 1px solid #ffcdd2;
+        margin-top: 10px;
+        text-align: center;
+    }
+
+    .modal-footer {
+        padding: 16px 24px;
+        border-top: 1px solid #eee;
+        display: flex;
+        justify-content: flex-end;
+        gap: 12px;
+    }
+
+    .btn {
+        padding: 10px 20px;
+        border: none;
+        border-radius: 8px;
+        font-size: 15px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.3s;
+    }
+
+    .btn-cancel {
+        background: #f5f5f5;
+        color: #666;
+    }
+
+        .btn-cancel:hover {
+            background: #e0e0e0;
+        }
+
+    .btn-save {
+        background: #3498db;
+        color: white;
+    }
+
+        .btn-save:hover {
+            background: #2980b9;
+            transform: translateY(-1px);
+            box-shadow: 0 4px 12px rgba(52, 152, 219, 0.3);
+        }
+
+    .btn-verify {
+        background: #2196F3;
+        color: white;
+    }
+
+        .btn-verify:hover {
+            background: #1976D2;
+            transform: translateY(-1px);
+            box-shadow: 0 4px 12px rgba(33, 150, 243, 0.3);
+        }
+
+        .btn-verify:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
+    .required::after {
+        content: " *";
+        color: #e74c3c;
+    }
+
+    .paymongo-info {
+        background: #e3f2fd;
+        border: 1px solid #90caf9;
+        border-radius: 6px;
+        padding: 12px;
+        margin-top: 8px;
+    }
+
+    .paymongo-info p {
+        margin: 0;
+        font-size: 13px;
+        color: #1976d2;
+        line-height: 1.4;
+    }
+
+    .paymongo-info strong {
+        color: #1565c0;
+    }
+
+    .btn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+    }
+
+    /* Loading Overlay */
+    .loading-overlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background: rgba(0, 0, 0, 0.5);
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        z-index: 9999;
+    }
+
+    .loading-spinner {
+        background: white;
+        padding: 20px 40px;
+        border-radius: 8px;
+        font-size: 16px;
+        font-weight: 500;
+        color: #333;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    }
+
+    .confirmation-modal {
+        max-width: 420px;
+    }
+
+    .confirmation-content {
+        text-align: center;
+        padding: 10px 0;
+    }
+
+    .confirmation-content h3 {
+        margin: 0 0 15px 0;
+        color: #333;
+        font-size: 22px;
+    }
+
+    .confirmation-content p {
+        margin: 10px 0;
+        color: #666;
+        line-height: 1.5;
+    }
+
+    .confirmation-content.text-only {
+        text-align: left;
+    }
+
+    .confirmation-warning {
+        color: #e74c3c;
+        font-weight: 600;
+    }
+
+    .confirmation-warning-box {
+        background: #fff4ce;
+        border: 1px solid #ffe28a;
+        color: #c0392b;
+        font-weight: 600;
+        padding: 12px 16px;
+        border-radius: 8px;
+        text-align: center;
+        margin-top: 12px;
+    }
+
+    /* Pagination Styles */
+    .pagination-container {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 16px 20px;
+        border-top: 1px solid #f0f0f0;
+        background: white;
+    }
+
+    .pagination-info {
+        color: #666;
+        font-size: 14px;
+    }
+
+    .pagination-controls {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+    }
+
+    .pagination-btn {
+        padding: 8px 12px;
+        border: 1px solid #ddd;
+        background: white;
+        color: #333;
+        border-radius: 6px;
+        cursor: pointer;
+        font-size: 14px;
+        font-weight: 500;
+        transition: all 0.2s;
+        min-width: 40px;
+    }
+
+    .pagination-btn:hover:not(:disabled) {
+        background: #f8f9fa;
+        border-color: #3498db;
+        color: #3498db;
+    }
+
+    .pagination-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+    }
+
+    .pagination-btn.active {
+        background: #3498db;
+        color: white;
+        border-color: #3498db;
+    }
+
+    .pagination-ellipsis {
+        padding: 8px 4px;
+        color: #999;
+        font-size: 14px;
+    }
+
+    /* Responsive design for smaller screens */
+    @@media (max-width: 768px) {
+        .action-buttons {
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .action-btn {
+            width: 32px;
+            height: 32px;
+        }
+
+        .action-icon {
+            width: 16px;
+            height: 16px;
+        }
+
+        .pagination-container {
+            flex-direction: column;
+            gap: 12px;
+        }
+    }
+</style>
+
+@code {
+    private string searchQuery = "";
+    
+    // Pagination variables
+    private int currentPage = 1;
+    private const int itemsPerPage = 10;
+    
+    private bool showWalkinModal = false;
+    private bool isEditMode = false;
+    private WalkIn currentWalkin = new WalkIn();
+    private List<WalkIn> walkins = new List<WalkIn>();
+    private List<WalkIn> filteredWalkins = new List<WalkIn>();
+    private List<Trainer> availableTrainers = new List<Trainer>();
+    private List<TrainerScheduleModel> trainerSchedules = new();
+    private List<TrainerScheduleModel> visibleSchedules = new();
+    private int selectedTrainerScheduleId = 0;
+    private Dictionary<string, string> validationErrors = new Dictionary<string, string>();
+    private bool isLoading = false;
+    private bool isInitializingTrainerSelection = false;
+    private bool isProcessingPayment = false;
+    private bool isVerifyingPayment = false;
+    private string? payMongoCheckoutUrl = null;
+    private string? pendingPaymentIntentId = null;
+    private string? pendingPaymentLinkId = null;
+    private bool showVerifyPaymentButton = false;
+    private System.Threading.Timer? paymentCheckTimer = null;
+
+    // Pagination computed properties
+    private List<WalkIn> PaginatedWalkins => 
+        filteredWalkins == null || !filteredWalkins.Any() 
+            ? new List<WalkIn>() 
+            : filteredWalkins.Skip((currentPage - 1) * itemsPerPage).Take(itemsPerPage).ToList();
+
+    private int TotalPages => 
+        filteredWalkins == null || filteredWalkins.Count == 0 
+            ? 1 
+            : (int)Math.Ceiling((double)filteredWalkins.Count / itemsPerPage);
+
+    protected override async Task OnInitializedAsync()
+    {
+        await ReleaseCompletedTrainerSchedulesAsync();
+        await LoadTrainersFromDatabase();
+        await LoadTrainerSchedules();
+        await LoadWalkinsFromDatabase();
+    }
+
+    private async Task LoadWalkinsFromDatabase()
+    {
+        isLoading = true;
+        StateHasChanged();
+
+        try
+        {
+            // Use AsNoTracking for read-only query to avoid tracking issues
+            // Order by VisitDate descending (newest first) so newly added walk-ins appear at the top
+            var allWalkins = await Context.WalkIns
+                .AsNoTracking()
+                .Where(w => w.IsArchived == false)
+                .Include(w => w.Trainer)
+                .Include(w => w.TrainerSchedule)
+                .OrderByDescending(w => w.VisitDate)
+                .ThenByDescending(w => w.WalkInID)
+                .ToListAsync();
+
+            // Remove duplicates: keep the one with the lowest WalkInID for each duplicate group
+            walkins = allWalkins
+                .GroupBy(w => new
+                {
+                    FirstName = w.FirstName?.Trim().ToLower() ?? "",
+                    LastName = w.LastName?.Trim().ToLower() ?? "",
+                    VisitDate = w.VisitDate.Date, // Use date only to catch same-day duplicates
+                    PaymentAmount = w.PaymentAmount
+                })
+                .Select(g => g.OrderBy(w => w.WalkInID).First()) // Keep the oldest (lowest ID)
+                .OrderByDescending(w => w.VisitDate)
+                .ThenByDescending(w => w.WalkInID)
+                .ToList();
+
+            filteredWalkins = walkins;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Error loading walk-ins: {ex.Message}");
+            System.Diagnostics.Debug.WriteLine($"Stack trace: {ex.StackTrace}");
+            // Show error to user
+            await JSRuntime.InvokeVoidAsync("alert", $"Error loading walk-ins: {ex.Message}");
+            walkins = new List<WalkIn>(); // Initialize empty list to prevent null reference
+            filteredWalkins = new List<WalkIn>();
+        }
+        finally
+        {
+            isLoading = false;
+            StateHasChanged();
+        }
+    }
+
+    private async Task LoadTrainersFromDatabase(int? includeTrainerId = null)
+    {
+        try
+        {
+            // Show ALL trainers in the dropdown (like Members page), sorted by name
+            availableTrainers = await Context.Trainers
+                .AsNoTracking()
+                .OrderBy(t => t.LastName)
+                .ThenBy(t => t.FirstName)
+                .ToListAsync();
+        }
+        catch (Exception ex)
+        {
+            await JSRuntime.InvokeVoidAsync("alert", $"Error loading trainers: {ex.Message}");
+        }
+    }
+
+    private async Task LoadTrainerSchedules(int? includeScheduleId = null)
+    {
+        var bookedScheduleIdsQuery = GetBookedTrainerScheduleIdsQuery();
+        IQueryable<TrainerSchedule> query = Context.TrainerSchedules
+            .AsNoTracking()
+            .Include(ts => ts.Trainer);
+
+        if (includeScheduleId.HasValue)
+        {
+            query = query.Where(ts =>
+                ts.TrainerScheduleID == includeScheduleId.Value ||
+                (ts.IsAvailable && !bookedScheduleIdsQuery.Contains(ts.TrainerScheduleID)));
+        }
+        else
+        {
+            query = query.Where(ts => ts.IsAvailable && !bookedScheduleIdsQuery.Contains(ts.TrainerScheduleID));
+        }
+
+        trainerSchedules = await query
+            .OrderBy(ts => ts.DayOfWeek)
+            .ThenBy(ts => ts.StartTime)
+            .ToListAsync();
+    }
+
+    private void HandleSearch()
+    {
+        // Reset pagination to first page when search changes
+        currentPage = 1;
+        
+        if (string.IsNullOrWhiteSpace(searchQuery))
+        {
+            filteredWalkins = walkins;
+        }
+        else
+        {
+            filteredWalkins = walkins.Where(w =>
+                (w.FirstName?.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (w.MiddleName?.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (w.LastName?.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                GetFullName(w).Contains(searchQuery, StringComparison.OrdinalIgnoreCase) ||
+                (w.Trainer != null && w.Trainer.FullName.Contains(searchQuery, StringComparison.OrdinalIgnoreCase)) ||
+                (w.PaymentMethod?.Contains(searchQuery, StringComparison.OrdinalIgnoreCase) ?? false)
+            ).ToList();
+        }
+    }
+
+    // Pagination methods
+    private void GoToPage(int page)
+    {
+        if (page >= 1 && page <= TotalPages)
+        {
+            currentPage = page;
+            StateHasChanged();
+        }
+    }
+
+    private void PreviousPage()
+    {
+        if (currentPage > 1)
+        {
+            currentPage--;
+            StateHasChanged();
+        }
+    }
+
+    private void NextPage()
+    {
+        if (currentPage < TotalPages)
+        {
+            currentPage++;
+            StateHasChanged();
+        }
+    }
+
+    // Helper method to get page numbers to display
+    private List<int> GetPageNumbers(int currentPage, int totalPages)
+    {
+        var pages = new List<int>();
+        int maxPagesToShow = 7;
+        
+        if (totalPages <= maxPagesToShow)
+        {
+            // Show all pages if total is less than max
+            for (int i = 1; i <= totalPages; i++)
+            {
+                pages.Add(i);
+            }
+        }
+        else
+        {
+            // Show pages with ellipsis
+            if (currentPage <= 4)
+            {
+                // Show first 5 pages, ellipsis, last page
+                for (int i = 1; i <= 5; i++)
+                {
+                    pages.Add(i);
+                }
+                pages.Add(-1); // -1 represents ellipsis
+                pages.Add(totalPages);
+            }
+            else if (currentPage >= totalPages - 3)
+            {
+                // Show first page, ellipsis, last 5 pages
+                pages.Add(1);
+                pages.Add(-1); // -1 represents ellipsis
+                for (int i = totalPages - 4; i <= totalPages; i++)
+                {
+                    pages.Add(i);
+                }
+            }
+            else
+            {
+                // Show first page, ellipsis, current-1, current, current+1, ellipsis, last page
+                pages.Add(1);
+                pages.Add(-1); // -1 represents ellipsis
+                for (int i = currentPage - 1; i <= currentPage + 1; i++)
+                {
+                    pages.Add(i);
+                }
+                pages.Add(-1); // -1 represents ellipsis
+                pages.Add(totalPages);
+            }
+        }
+        
+        return pages;
+    }
+
+    private string GetFullName(WalkIn walkin)
+    {
+        if (walkin == null) return "";
+        
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(walkin.FirstName)) parts.Add(CapitalizeName(walkin.FirstName));
+        if (!string.IsNullOrWhiteSpace(walkin.MiddleName)) parts.Add(CapitalizeName(walkin.MiddleName));
+        if (!string.IsNullOrWhiteSpace(walkin.LastName)) parts.Add(CapitalizeName(walkin.LastName));
+        
+        return string.Join(" ", parts);
+    }
+
+    private void OnTrainerChanged()
+    {
+        if (currentWalkin.TrainerID.HasValue)
+        {
+            visibleSchedules = trainerSchedules
+                .Where(ts => ts.TrainerID == currentWalkin.TrainerID.Value)
+                .ToList();
+            if (isInitializingTrainerSelection && currentWalkin.TrainerScheduleID.HasValue &&
+                visibleSchedules.Any(ts => ts.TrainerScheduleID == currentWalkin.TrainerScheduleID.Value))
+            {
+                selectedTrainerScheduleId = currentWalkin.TrainerScheduleID.Value;
+            }
+            else
+            {
+                selectedTrainerScheduleId = 0;
+                currentWalkin.TrainerScheduleID = null;
+            }
+        }
+        else
+        {
+            visibleSchedules = new();
+            selectedTrainerScheduleId = 0;
+            currentWalkin.TrainerScheduleID = null;
+        }
+        OnScheduleChanged();
+    }
+
+    private void OnScheduleChanged()
+    {
+        currentWalkin.TrainerScheduleID = selectedTrainerScheduleId > 0
+            ? selectedTrainerScheduleId
+            : null;
+    }
+
+    private async Task OpenAddWalkinModal()
+    {
+        isEditMode = false;
+        
+        // Load walk-in price from system settings
+        decimal walkInPrice = 0;
+        try
+        {
+            var setting = await Context.SystemSettings
+                .FirstOrDefaultAsync(s => s.SettingKey == "WalkInPrice");
+            
+            if (setting != null && decimal.TryParse(setting.SettingValue, out decimal price))
+            {
+                walkInPrice = price;
+            }
+        }
+        catch
+        {
+            // Silently handle if table doesn't exist yet
+            walkInPrice = 0;
+        }
+        
+        currentWalkin = new WalkIn
+        {
+            VisitDate = DateTime.Now,
+            PaymentAmount = walkInPrice,
+            PaymentMethod = "Cash",
+            TrainerID = null,
+            TrainerScheduleID = null,
+            IsOnlinePayment = false,
+            PayMongoPaymentId = null,
+            PayMongoStatus = null
+        };
+        selectedTrainerScheduleId = 0;
+        visibleSchedules = new();
+        validationErrors.Clear();
+        isProcessingPayment = false;
+        isVerifyingPayment = false;
+        payMongoCheckoutUrl = null;
+        showVerifyPaymentButton = false;
+        pendingPaymentIntentId = null;
+        showWalkinModal = true;
+        await LoadTrainersFromDatabase(null);
+        await LoadTrainerSchedules();
+        OnTrainerChanged();
+        StateHasChanged();
+    }
+
+    private async Task EditWalkin(WalkIn walkin)
+    {
+        isEditMode = true;
+        currentWalkin = new WalkIn
+        {
+            WalkInID = walkin.WalkInID,
+            FirstName = walkin.FirstName,
+            MiddleName = walkin.MiddleName,
+            LastName = walkin.LastName,
+            VisitDate = walkin.VisitDate,
+            PaymentAmount = walkin.PaymentAmount,
+            PaymentMethod = walkin.PaymentMethod ?? "Cash",
+            TrainerID = walkin.TrainerID,
+            TrainerScheduleID = walkin.TrainerScheduleID
+        };
+        selectedTrainerScheduleId = walkin.TrainerScheduleID ?? 0;
+        validationErrors.Clear();
+        showWalkinModal = true;
+        await LoadTrainersFromDatabase(currentWalkin.TrainerID);
+        await LoadTrainerSchedules(selectedTrainerScheduleId == 0 ? null : selectedTrainerScheduleId);
+        isInitializingTrainerSelection = true;
+        OnTrainerChanged();
+        isInitializingTrainerSelection = false;
+        StateHasChanged();
+    }
+
+    private WalkIn? selectedWalkin;
+    private bool showWalkinArchiveConfirmation = false;
+
+    private void ConfirmWalkinArchive(WalkIn walkin)
+    {
+        selectedWalkin = walkin;
+        showWalkinArchiveConfirmation = true;
+        StateHasChanged();
+    }
+
+    private void CloseWalkinArchiveConfirmation()
+    {
+        showWalkinArchiveConfirmation = false;
+        selectedWalkin = null;
+        StateHasChanged();
+    }
+
+    private void ConvertToMember(WalkIn walkin)
+    {
+        // Navigate to Payment page with walkInId parameter
+        NavigationManager.NavigateTo($"/payment?walkInId={walkin.WalkInID}");
+    }
+
+    private async Task ArchiveWalkin()
+    {
+        if (selectedWalkin == null)
+            return;
+
+        try
+        {
+            var walkinToArchive = await Context.WalkIns.FindAsync(selectedWalkin.WalkInID);
+            if (walkinToArchive != null)
+            {
+                var previousScheduleId = walkinToArchive.TrainerScheduleID;
+                walkinToArchive.IsArchived = true;
+                Context.WalkIns.Update(walkinToArchive);
+                await UpdateTrainerScheduleAvailability(previousScheduleId, null);
+                await Context.SaveChangesAsync();
+                
+                // Log audit action
+                var walkinName = $"{walkinToArchive.FirstName} {walkinToArchive.LastName}";
+                await LogAuditAction("Walk-in Archived", "WalkIn", walkinToArchive.WalkInID, walkinName, $"Archived walk-in: {walkinName}");
+                
+                await LoadWalkinsFromDatabase();
+                await LoadTrainersFromDatabase();
+                CloseWalkinArchiveConfirmation();
+                await JSRuntime.InvokeVoidAsync("alert", "Walk-in archived successfully!");
+            }
+        }
+        catch (Exception ex)
+        {
+            await JSRuntime.InvokeVoidAsync("alert", $"Error archiving walk-in: {ex.Message}");
+        }
+    }
+
+    private void ValidateWalkin()
+    {
+        validationErrors.Clear();
+
+        if (string.IsNullOrWhiteSpace(currentWalkin.FirstName))
+        {
+            validationErrors["FirstName"] = "First name is required";
+        }
+
+        if (string.IsNullOrWhiteSpace(currentWalkin.LastName))
+        {
+            validationErrors["LastName"] = "Last name is required";
+        }
+
+        if (currentWalkin.PaymentAmount <= 0)
+        {
+            validationErrors["PaymentAmount"] = "Payment amount must be greater than 0";
+        }
+
+        if (currentWalkin.VisitDate > DateTime.Now)
+        {
+            validationErrors["VisitDate"] = "Visit date cannot be in the future";
+        }
+
+        if (string.IsNullOrWhiteSpace(currentWalkin.PaymentMethod))
+        {
+            validationErrors["PaymentMethod"] = "Payment method is required";
+        }
+
+        if (currentWalkin.TrainerID.HasValue)
+        {
+            if (selectedTrainerScheduleId <= 0)
+            {
+                validationErrors["TrainerScheduleID"] = "Please select a schedule for the trainer";
+            }
+        }
+        else
+        {
+            currentWalkin.TrainerScheduleID = null;
+            selectedTrainerScheduleId = 0;
+        }
+
+        if (validationErrors.Count > 0)
+        {
+            validationErrors["General"] = "Please fill in all required fields correctly";
+        }
+    }
+
+    // Helper method to capitalize first letter of each name
+    private string CapitalizeName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return name;
+        
+        name = name.Trim();
+        if (name.Length == 0)
+            return name;
+        
+        // Capitalize first letter, lowercase the rest
+        return char.ToUpper(name[0]) + (name.Length > 1 ? name.Substring(1).ToLower() : "");
+    }
+
+    private async Task SaveWalkin()
+    {
+        ValidateWalkin();
+
+        if (validationErrors.Count > 0)
+        {
+            StateHasChanged();
+            return;
+        }
+
+        // If PayMongo payment, process payment first
+        if (currentWalkin.PaymentMethod == "PayMongo" && !isEditMode)
+        {
+            await ProcessPayMongoPayment();
+            return;
+        }
+
+        // Capitalize names before saving
+        currentWalkin.FirstName = CapitalizeName(currentWalkin.FirstName);
+        if (!string.IsNullOrWhiteSpace(currentWalkin.MiddleName))
+        {
+            currentWalkin.MiddleName = CapitalizeName(currentWalkin.MiddleName);
+        }
+        currentWalkin.LastName = CapitalizeName(currentWalkin.LastName);
+
+        try
+        {
+            if (isEditMode)
+            {
+                var existingWalkin = await Context.WalkIns.FindAsync(currentWalkin.WalkInID);
+                if (existingWalkin != null)
+                {
+                    var previousScheduleId = existingWalkin.TrainerScheduleID;
+                    existingWalkin.FirstName = currentWalkin.FirstName;
+                    existingWalkin.MiddleName = currentWalkin.MiddleName;
+                    existingWalkin.LastName = currentWalkin.LastName;
+                    existingWalkin.VisitDate = currentWalkin.VisitDate;
+                    existingWalkin.PaymentAmount = currentWalkin.PaymentAmount;
+                    existingWalkin.PaymentMethod = currentWalkin.PaymentMethod;
+                    existingWalkin.TrainerID = currentWalkin.TrainerID;
+                    existingWalkin.TrainerScheduleID = currentWalkin.TrainerScheduleID;
+                    await UpdateTrainerScheduleAvailability(previousScheduleId, existingWalkin.TrainerScheduleID);
+                    Context.WalkIns.Update(existingWalkin);
+                    
+                    // Log audit action
+                    var walkinName = $"{existingWalkin.FirstName} {existingWalkin.LastName}";
+                    await LogAuditAction("Walk-in Updated", "WalkIn", existingWalkin.WalkInID, walkinName, $"Updated walk-in: {walkinName}");
+                }
+            }
+            else
+            {
+                Context.WalkIns.Add(currentWalkin);
+                await UpdateTrainerScheduleAvailability(null, currentWalkin.TrainerScheduleID);
+            }
+
+            await Context.SaveChangesAsync();
+            
+            // Log audit action for new walk-in
+            if (!isEditMode)
+            {
+                var walkinName = $"{currentWalkin.FirstName} {currentWalkin.LastName}";
+                await LogAuditAction("Walk-in Created", "WalkIn", currentWalkin.WalkInID, walkinName, $"Created walk-in: {walkinName} - ₱{currentWalkin.PaymentAmount:N2}");
+            }
+            
+            // Reset to first page to show newly added walk-in at the top
+            if (!isEditMode)
+            {
+                currentPage = 1;
+            }
+            
+            await LoadWalkinsFromDatabase();
+            await LoadTrainersFromDatabase();
+            await LoadTrainerSchedules();
+
+            // Show toast notification depending on mode
+            if (isEditMode)
+            {
+                ToastService.ShowSuccess("Updated successfully");
+            }
+            else
+            {
+                ToastService.ShowSuccess("Added successfully");
+            }
+
+            CloseModal();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Error saving walk-in: {ex.Message}");
+            validationErrors["General"] = $"Error saving walk-in: {ex.Message}";
+            ToastService.ShowError($"Error saving walk-in: {ex.Message}");
+            StateHasChanged();
+        }
+    }
+
+    private async Task ProcessPayMongoPayment()
+    {
+        isProcessingPayment = true;
+        StateHasChanged();
+
+        try
+        {
+            // Capitalize names before creating payment
+            currentWalkin.FirstName = CapitalizeName(currentWalkin.FirstName);
+            if (!string.IsNullOrWhiteSpace(currentWalkin.MiddleName))
+            {
+                currentWalkin.MiddleName = CapitalizeName(currentWalkin.MiddleName);
+            }
+            currentWalkin.LastName = CapitalizeName(currentWalkin.LastName);
+
+            var customerName = $"{currentWalkin.FirstName} {currentWalkin.LastName}".Trim();
+            var description = $"Walk-in payment for {customerName} - {currentWalkin.VisitDate:MMM dd, yyyy}";
+            var referenceId = $"WALKIN-{DateTime.Now:yyyyMMddHHmmss}";
+
+            var paymentResponse = await PayMongoService.CreatePaymentLinkAsync(
+                currentWalkin.PaymentAmount,
+                description,
+                referenceId
+            );
+
+            if (!paymentResponse.Success)
+            {
+                validationErrors["General"] = $"Failed to create payment link: {paymentResponse.Message}";
+                ToastService.ShowError($"Payment error: {paymentResponse.Message}");
+                isProcessingPayment = false;
+                StateHasChanged();
+                return;
+            }
+
+            // Store payment info temporarily (DO NOT save to database yet)
+            currentWalkin.PayMongoPaymentId = paymentResponse.PaymentIntentId;
+            currentWalkin.PayMongoStatus = "pending";
+            currentWalkin.IsOnlinePayment = true;
+            payMongoCheckoutUrl = paymentResponse.CheckoutUrl;
+            pendingPaymentIntentId = paymentResponse.PaymentIntentId;
+            pendingPaymentLinkId = paymentResponse.PaymentLinkId; // Store link ID for status checking
+            showVerifyPaymentButton = true;
+
+            // Open PayMongo checkout in new window/tab
+            await JSRuntime.InvokeVoidAsync("window.open", payMongoCheckoutUrl, "_blank");
+
+            ToastService.ShowInfo("Payment page opened. After completing payment, return here - it will verify automatically.");
+            
+            // Start automatic payment checking (every 2 seconds for faster detection)
+            StartAutoPaymentVerification();
+            
+            // Also set up focus event to check immediately when user returns
+            await SetupFocusCheck();
+            
+            // Check immediately after a short delay (in case payment was already completed)
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(2000);
+                await InvokeAsync(async () => await CheckPaymentStatusAutomatically());
+            });
+            
+            // Keep modal open so user can verify payment
+            StateHasChanged();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Error processing PayMongo payment: {ex.Message}");
+            validationErrors["General"] = $"Error processing payment: {ex.Message}";
+            ToastService.ShowError($"Payment error: {ex.Message}");
+        }
+        finally
+        {
+            isProcessingPayment = false;
+            StateHasChanged();
+        }
+    }
+
+    private void OnPaymentMethodChanged()
+    {
+        if (currentWalkin.PaymentMethod != "PayMongo")
+        {
+            currentWalkin.PayMongoPaymentId = null;
+            currentWalkin.PayMongoStatus = null;
+            currentWalkin.IsOnlinePayment = false;
+            // Reset payment verification state
+            showVerifyPaymentButton = false;
+            pendingPaymentIntentId = null;
+            payMongoCheckoutUrl = null;
+        }
+    }
+
+    private async Task UpdateTrainerScheduleAvailability(int? previousScheduleId, int? newScheduleId)
+    {
+        if (previousScheduleId.HasValue && previousScheduleId != newScheduleId)
+        {
+            await SetTrainerScheduleAvailability(previousScheduleId.Value, true);
+        }
+
+        if (newScheduleId.HasValue && newScheduleId != previousScheduleId)
+        {
+            await SetTrainerScheduleAvailability(newScheduleId.Value, false);
+        }
+    }
+
+    private async Task SetTrainerScheduleAvailability(int scheduleId, bool isAvailable)
+    {
+        var schedule = await Context.TrainerSchedules.FindAsync(scheduleId);
+        if (schedule != null)
+        {
+            schedule.IsAvailable = isAvailable;
+            Context.TrainerSchedules.Update(schedule);
+        }
+    }
+
+    private IQueryable<int> GetBookedTrainerScheduleIdsQuery()
+    {
+        var memberSchedules = Context.Members
+            .Where(m => !m.IsArchived && m.TrainerScheduleID.HasValue)
+            .Select(m => m.TrainerScheduleID!.Value);
+
+        var walkInSchedules = Context.WalkIns
+            .Where(w => !w.IsArchived && w.TrainerScheduleID.HasValue)
+            .Select(w => w.TrainerScheduleID!.Value);
+
+        return memberSchedules.Union(walkInSchedules);
+    }
+
+    private async Task ReleaseCompletedTrainerSchedulesAsync()
+    {
+        var coordinator = new TrainerScheduleCoordinator(DbContextFactory);
+        await coordinator.ReleaseCompletedScheduleBlocksAsync();
+    }
+
+    private async Task VerifyAndSavePayment()
+    {
+        if (string.IsNullOrEmpty(pendingPaymentIntentId))
+        {
+            ToastService.ShowError("No payment to verify.");
+            return;
+        }
+
+        isVerifyingPayment = true;
+        StateHasChanged();
+
+        try
+        {
+            // Check payment status with PayMongo - try link ID first, then intent ID
+            var paymentIdToCheck = !string.IsNullOrEmpty(pendingPaymentLinkId) ? pendingPaymentLinkId : pendingPaymentIntentId;
+            var paymentStatus = await PayMongoService.CheckPaymentStatusAsync(paymentIdToCheck ?? "");
+
+            // Check if payment is completed (PayMongo uses various status values)
+            var statusLower = paymentStatus.Status?.ToLower() ?? "";
+            var isPaid = statusLower == "succeeded" || 
+                        statusLower == "paid" ||
+                        statusLower == "paid_off" ||
+                        statusLower == "paidoff";
+            
+            System.Diagnostics.Debug.WriteLine($"Manual verify - Payment status: {paymentStatus.Status}, IsPaid: {isPaid}");
+
+            if (isPaid)
+            {
+                // Payment confirmed - now save to database
+                currentWalkin.PayMongoStatus = "paid";
+                currentWalkin.PayMongoPaymentId = pendingPaymentIntentId;
+                currentWalkin.IsOnlinePayment = true;
+
+                // Capitalize names before saving
+                currentWalkin.FirstName = CapitalizeName(currentWalkin.FirstName);
+                if (!string.IsNullOrWhiteSpace(currentWalkin.MiddleName))
+                {
+                    currentWalkin.MiddleName = CapitalizeName(currentWalkin.MiddleName);
+                }
+                currentWalkin.LastName = CapitalizeName(currentWalkin.LastName);
+
+                // Save walk-in to database
+                Context.WalkIns.Add(currentWalkin);
+                await UpdateTrainerScheduleAvailability(null, currentWalkin.TrainerScheduleID);
+                await Context.SaveChangesAsync();
+
+                ToastService.ShowSuccess("Payment verified! Walk-in saved successfully.");
+                
+                // Stop auto-verification timer
+                paymentCheckTimer?.Dispose();
+                paymentCheckTimer = null;
+                
+                // Reset payment verification state
+                showVerifyPaymentButton = false;
+                pendingPaymentIntentId = null;
+                payMongoCheckoutUrl = null;
+
+                // Close modal and reload
+                CloseModal();
+                await LoadWalkinsFromDatabase();
+            }
+            else
+            {
+                // Payment not completed
+                var statusMessage = paymentStatus.Status?.ToLower() ?? "unknown";
+                if (statusMessage == "pending" || statusMessage == "awaiting_payment_method")
+                {
+                    ToastService.ShowWarning("Payment is still pending. Please complete the payment first, then verify again.");
+                }
+                else
+                {
+                    ToastService.ShowError($"Payment not completed. Status: {paymentStatus.Status ?? "Unknown"}. Please complete the payment or cancel.");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Error verifying payment: {ex.Message}");
+            ToastService.ShowError($"Error verifying payment: {ex.Message}");
+        }
+        finally
+        {
+            isVerifyingPayment = false;
+            StateHasChanged();
+        }
+    }
+
+    private void StartAutoPaymentVerification()
+    {
+        // Stop any existing timer
+        paymentCheckTimer?.Dispose();
+        
+        // Start checking payment status every 2 seconds for faster detection
+        paymentCheckTimer = new System.Threading.Timer(async _ =>
+        {
+            await CheckPaymentStatusAutomatically();
+        }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+    }
+
+    private async Task CheckPaymentStatusAutomatically()
+    {
+        if (string.IsNullOrEmpty(pendingPaymentIntentId) || !showVerifyPaymentButton || isVerifyingPayment || !showWalkinModal)
+            return;
+
+        try
+        {
+            // Check payment status - try link ID first, then intent ID
+            var paymentIdToCheck = !string.IsNullOrEmpty(pendingPaymentLinkId) ? pendingPaymentLinkId : pendingPaymentIntentId;
+            var paymentStatus = await PayMongoService.CheckPaymentStatusAsync(paymentIdToCheck ?? "");
+            System.Diagnostics.Debug.WriteLine($"Auto-check payment status (ID: {paymentIdToCheck}): {paymentStatus.Status}");
+            
+            // PayMongo uses various status values - check for all possible "paid" statuses
+            var statusLower = paymentStatus.Status?.ToLower() ?? "";
+            var isPaid = statusLower == "succeeded" || 
+                        statusLower == "paid" ||
+                        statusLower == "paid_off" ||
+                        statusLower == "paidoff";
+
+            if (isPaid)
+            {
+                System.Diagnostics.Debug.WriteLine("Payment detected as paid, auto-verifying...");
+                // Automatically verify and save
+                await InvokeAsync(async () =>
+                {
+                    await VerifyAndSavePayment();
+                });
+            }
+            else
+            {
+                System.Diagnostics.Debug.WriteLine($"Payment status: {paymentStatus.Status} - not yet paid");
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Auto-check payment error: {ex.Message}");
+        }
+    }
+
+    private async Task SetupFocusCheck()
+    {
+        // Set up JavaScript to check payment when window regains focus
+        await JSRuntime.InvokeVoidAsync("eval", @"
+            (function() {
+                // Remove existing listener if any
+                if (window.paymongoFocusHandler) {
+                    window.removeEventListener('focus', window.paymongoFocusHandler);
+                    window.removeEventListener('visibilitychange', window.paymongoVisibilityHandler);
+                }
+                
+                // Create new handler
+                window.paymongoFocusHandler = function() {
+                    // Small delay to ensure page is ready
+                    setTimeout(function() {
+                        // Trigger payment check by dispatching a custom event
+                        window.dispatchEvent(new Event('checkPaymentStatus'));
+                    }, 500);
+                };
+                
+                window.paymongoVisibilityHandler = function() {
+                    if (!document.hidden) {
+                        window.paymongoFocusHandler();
+                    }
+                };
+                
+                window.addEventListener('focus', window.paymongoFocusHandler);
+                window.addEventListener('visibilitychange', window.paymongoVisibilityHandler);
+            })();
+        ");
+        
+        // Also check immediately when setting up
+        await Task.Delay(1000);
+        await CheckPaymentStatusAutomatically();
+    }
+
+    private async Task OnModalFocus()
+    {
+        // When modal regains focus, check payment status immediately
+        if (showVerifyPaymentButton && !string.IsNullOrEmpty(pendingPaymentIntentId))
+        {
+            await CheckPaymentStatusAutomatically();
+        }
+    }
+
+    private void CloseModal()
+    {
+        showWalkinModal = false;
+        currentWalkin = new WalkIn();
+        validationErrors.Clear();
+        selectedTrainerScheduleId = 0;
+        visibleSchedules = new();
+        // Reset payment verification state
+        showVerifyPaymentButton = false;
+        pendingPaymentIntentId = null;
+        pendingPaymentLinkId = null;
+        payMongoCheckoutUrl = null;
+        isProcessingPayment = false;
+        isVerifyingPayment = false;
+        // Stop auto-verification timer
+        paymentCheckTimer?.Dispose();
+        paymentCheckTimer = null;
+        StateHasChanged();
+    }
+
+    private async Task LogAuditAction(string action, string entityType, int? entityID, string entityName, string description, string status = "Success", string errorMessage = "")
+    {
+        try
+        {
+            var username = await AuthService.GetCurrentUsername();
+            var userId = await AuthService.GetCurrentUserId();
+
+            var auditLog = new AuditLog
+            {
+                Action = action,
+                EntityType = entityType,
+                EntityID = entityID,
+                EntityName = entityName,
+                PerformedBy = username,
+                PerformedByUserID = userId,
+                Description = description,
+                Timestamp = DateTime.Now,
+                Status = status,
+                ErrorMessage = errorMessage
+            };
+
+            Context.AuditLogs.Add(auditLog);
+            await Context.SaveChangesAsync();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"Error logging audit action: {ex.Message}");
+        }
+    }
+}
+
+@if (showWalkinArchiveConfirmation)
+{
+    <div class="modal-overlay" @onclick="CloseWalkinArchiveConfirmation">
+        <div class="modal-content confirmation-modal" @onclick:stopPropagation="true">
+            <div class="modal-header">
+                <h2>Archive Walk-in</h2>
+                <button class="close-btn" @onclick="CloseWalkinArchiveConfirmation">×</button>
+            </div>
+
+            <div class="modal-body">
+                <div class="confirmation-content text-only">
+                    <h3>Archive Walk-in</h3>
+                    <p>You are about to archive <strong>@GetFullName(selectedWalkin)</strong>.</p>
+                    <div class="confirmation-warning-box">
+                        This will remove the walk-in from the active list. Continue?
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-footer">
+                <button class="btn btn-cancel" @onclick="CloseWalkinArchiveConfirmation">Cancel</button>
+                <button class="btn btn-danger" @onclick="ArchiveWalkin">Yes, Archive Walk-in</button>
+            </div>
+        </div>
+    </div>
+}
